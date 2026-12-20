@@ -1,0 +1,34 @@
+# Node / React
+node_modules/
+client/dist/
+client/.vite/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# Environment & Secrets
+.env
+*.env.local
+
+# Local Uploads, Audio, Models & Logs
+uploads/
+temp_audio/
+*.wav
+*.webm
+*.mp3
+*.onnx
+*.onnx.json
+*.task
+logs/
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/

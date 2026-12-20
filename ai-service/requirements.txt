@@ -1,0 +1,29 @@
+# Core Web & Async API
+fastapi==0.168.3
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
+python-dotenv==1.2.4
+python-multipart==0.0.36
+websockets==17.4
+httpx==0.29.0
+
+# Speech-to-Text, Audio DSP & Text-to-Speech
+faster-whisper==1.2.1
+piper-tts==1.9.2
+numpy==2.5.5
+scipy==1.18.1
+librosa==1.1.0
+soundfile==0.14.0
+
+# Resume PDF Parsing & Embeddings
+pymupdf==2.3
+sentence-transformers==6.3.0
+
+# Computer Vision & Framing
+opencv-python==5.1.0.95
+mediapipe==1.5.0
+
+# Machine Learning & Telemetry
+scikit-learn==1.10.0
+joblib==1.6.0
+psutil==7.2.2
