@@ -7,7 +7,7 @@ deterministic rubric scoring, adaptive difficulty, and conversation history.
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 
 class InterviewState(str, Enum):
@@ -62,6 +62,7 @@ ALLOWED_TRANSITIONS: Dict[InterviewState, Set[InterviewState]] = {
     },
     InterviewState.PROCESSING_TURN: {
         InterviewState.AI_ASKING,
+        InterviewState.WAITING_FOR_USER,  # Recover cleanly if STT/LLM/TTS errors
         InterviewState.COMPLETED,
     },
     InterviewState.COMPLETED: set(),
@@ -219,6 +220,31 @@ class InterviewStateMachine:
     def begin_processing_answer(self) -> InterviewState:
         """Lock turn submission while STT and LLM evaluation run."""
         return self._transition(InterviewState.PROCESSING_TURN)
+
+    def snapshot_turn_state(self) -> Dict[str, Any]:
+        """Capture counters before turn evaluation so aborted turns can roll back."""
+        return {
+            "core_questions_asked": self.core_questions_asked,
+            "follow_ups_on_current_topic": self.follow_ups_on_current_topic,
+            "current_difficulty": self.current_difficulty,
+            "turn_count": len(self.turns),
+        }
+
+    def recover_from_processing_error(
+        self, snapshot: Optional[Dict[str, Any]] = None
+    ) -> InterviewState:
+        """Roll back an aborted evaluation/reply back to WAITING_FOR_USER safely."""
+        if snapshot is not None:
+            self.turns = self.turns[: int(snapshot["turn_count"])]
+            self.core_questions_asked = int(snapshot["core_questions_asked"])
+            self.follow_ups_on_current_topic = int(snapshot["follow_ups_on_current_topic"])
+            self.current_difficulty = snapshot["current_difficulty"]
+            self.state = InterviewState.WAITING_FOR_USER
+            return self.state
+
+        if self.state == InterviewState.PROCESSING_TURN:
+            return self._transition(InterviewState.WAITING_FOR_USER)
+        return self.state
 
     def force_end_interview(self) -> InterviewState:
         """Allow ending a session cleanly early (e.g., user clicks End Interview)."""

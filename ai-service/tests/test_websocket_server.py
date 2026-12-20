@@ -264,6 +264,27 @@ class TestWebSocketInterviewServer(unittest.TestCase):
                 recovered = ws.receive_json()
                 self.assertEqual(recovered["state"], "WAITING_FOR_USER")
 
+    def test_ollama_error_during_submit_text_unlocks_waiting_for_user(self) -> None:
+        from app.services.llm_interviewer import OllamaServiceError
+
+        app = _build_test_app()
+        app.state.llm_client.evaluate_answer.side_effect = OllamaServiceError("Ollama offline")
+        with TestClient(app) as client:
+            with client.websocket_connect("/ws/interview/ws-text-err-1") as ws:
+                ws.send_json({"type": "start_session", "mode": "practice", "max_questions": 2})
+                ws.receive_json()  # AI_ASKING
+                ws.receive_json()  # ai_turn
+                ws.send_json({"type": "tts_playback_finished"})
+                self.assertEqual(ws.receive_json()["state"], "WAITING_FOR_USER")
+
+                ws.send_json({"type": "submit_text", "text": "Here is my answer."})
+                self.assertEqual(ws.receive_json()["state"], "PROCESSING_TURN")
+                err = ws.receive_json()
+                self.assertEqual(err["type"], "error")
+                self.assertIn("Ollama offline", err["message"])
+                recovered = ws.receive_json()
+                self.assertEqual(recovered["state"], "WAITING_FOR_USER")
+
 
 if __name__ == "__main__":
     unittest.main()

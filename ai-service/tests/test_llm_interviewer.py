@@ -302,6 +302,33 @@ class TestModeIsolationAndRunner(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(written_only["hiring_verdict"]["decision"], "Strong Hire")
         self.assertIn("not captured", written_only["communication_analysis"]["talking_style"])
 
+    async def test_runner_recovers_atomically_when_reply_generation_fails(self) -> None:
+        mock_llm = AsyncMock(spec=OllamaInterviewClient)
+        mock_llm.generate_opening_question.return_value = {
+            "greeting": "Welcome.",
+            "question": "Explain REST APIs.",
+            "topic": "Backend",
+        }
+        mock_llm.evaluate_answer.return_value = TurnEvaluation(7, 7, 8, 7, 7, needs_follow_up=False)
+        mock_llm.generate_interviewer_reply.side_effect = OllamaServiceError("Ollama timed out")
+
+        runner = ConversationalInterviewRunner(
+            session_id="err-recover",
+            job_role="Backend Developer",
+            max_core_questions=2,
+            llm_client=mock_llm,
+        )
+        await runner.start()
+        runner.mark_ai_finished_speaking()
+
+        with self.assertRaises(OllamaServiceError):
+            await runner.submit_answer("REST uses HTTP verbs cleanly.")
+
+        # Must unlock cleanly to WAITING_FOR_USER without keeping an uncommitted turn
+        self.assertEqual(runner.state_machine.state, InterviewState.WAITING_FOR_USER)
+        self.assertEqual(len(runner.state_machine.turns), 0)
+        self.assertEqual(runner.state_machine.core_questions_asked, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

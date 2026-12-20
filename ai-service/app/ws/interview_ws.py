@@ -401,6 +401,15 @@ async def _handle_json_message(
         if ctx.runner is None:
             await _send_error(websocket, "Session not started. Send start_session first.")
             return True
+        if ctx.runner.state_machine.state not in {
+            InterviewState.WAITING_FOR_USER,
+            InterviewState.USER_SPEAKING,
+        }:
+            await _send_error(
+                websocket,
+                f"Cannot submit answer while in state {ctx.runner.state_machine.state.value}.",
+            )
+            return True
         text = str(payload.get("text", "")).strip()
         if not text:
             await _send_error(websocket, "Text answer cannot be empty.")
@@ -481,7 +490,8 @@ async def interview_websocket(websocket: WebSocket, session_id: str) -> None:
             ) as exc:
                 await _send_error(websocket, str(exc))
                 if ctx.runner is not None:
-                    await _send_state(websocket, ctx.runner.state_machine.state)
+                    recovered = ctx.runner.state_machine.recover_from_processing_error()
+                    await _send_state(websocket, recovered)
             except Exception as exc:
                 traceback.print_exc()
                 await _send_error(
@@ -489,7 +499,8 @@ async def interview_websocket(websocket: WebSocket, session_id: str) -> None:
                     f"Server processing error ({type(exc).__name__}): {exc}",
                 )
                 if ctx.runner is not None:
-                    await _send_state(websocket, ctx.runner.state_machine.state)
+                    recovered = ctx.runner.state_machine.recover_from_processing_error()
+                    await _send_state(websocket, recovered)
 
     except WebSocketDisconnect:
         pass

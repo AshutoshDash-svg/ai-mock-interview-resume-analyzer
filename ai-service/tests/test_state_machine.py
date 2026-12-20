@@ -166,6 +166,23 @@ class TestInterviewStateMachine(unittest.TestCase):
         with self.assertRaises(InvalidStateTransitionError):
             engine.begin_processing_answer()
 
+    def test_recover_from_processing_error_restores_waiting_state(self) -> None:
+        engine = InterviewStateMachine(session_id="sess-006", job_role="SDE", max_core_questions=2)
+        engine.start_interview()
+        engine.mark_question_spoken()
+        snap = engine.snapshot_turn_state()
+        engine.begin_processing_answer()
+
+        # Simulate process_turn mutating before a downstream reply call failed
+        engine.process_turn("Q1", "Partial", TurnEvaluation(6, 6, 7, 6, 6))
+        self.assertEqual(len(engine.turns), 1)
+        self.assertEqual(engine.core_questions_asked, 2)
+
+        recovered = engine.recover_from_processing_error(snap)
+        self.assertEqual(recovered, InterviewState.WAITING_FOR_USER)
+        self.assertEqual(len(engine.turns), 0)
+        self.assertEqual(engine.core_questions_asked, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

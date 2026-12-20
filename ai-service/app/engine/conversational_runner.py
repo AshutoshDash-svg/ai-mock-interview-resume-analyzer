@@ -107,32 +107,37 @@ class ConversationalInterviewRunner:
         if not cleaned_answer:
             cleaned_answer = "(No clear spoken answer captured.)"
 
+        snapshot = self.state_machine.snapshot_turn_state()
         self.state_machine.begin_processing_answer()
         recent_history = self.state_machine.get_recent_history()
 
-        evaluation = await self.llm.evaluate_answer(
-            job_role=self.state_machine.job_role,
-            difficulty=self.state_machine.current_difficulty,
-            question_text=self.current_question,
-            student_transcript=cleaned_answer,
-            recent_history=recent_history,
-        )
+        try:
+            evaluation = await self.llm.evaluate_answer(
+                job_role=self.state_machine.job_role,
+                difficulty=self.state_machine.current_difficulty,
+                question_text=self.current_question,
+                student_transcript=cleaned_answer,
+                recent_history=recent_history,
+            )
 
-        decision = self.state_machine.process_turn(
-            question_text=self.current_question,
-            user_transcript=cleaned_answer,
-            evaluation=evaluation,
-        )
+            decision = self.state_machine.process_turn(
+                question_text=self.current_question,
+                user_transcript=cleaned_answer,
+                evaluation=evaluation,
+            )
 
-        reply = await self.llm.generate_interviewer_reply(
-            decision=decision,
-            job_role=self.state_machine.job_role,
-            resume_summary=self.resume_summary,
-            recent_history=self.state_machine.get_recent_history(),
-            asked_questions=self.asked_questions,
-            upcoming_core_question=self.state_machine.core_questions_asked,
-            max_core_questions=self.state_machine.max_core_questions,
-        )
+            reply = await self.llm.generate_interviewer_reply(
+                decision=decision,
+                job_role=self.state_machine.job_role,
+                resume_summary=self.resume_summary,
+                recent_history=self.state_machine.get_recent_history(),
+                asked_questions=self.asked_questions,
+                upcoming_core_question=self.state_machine.core_questions_asked,
+                max_core_questions=self.state_machine.max_core_questions,
+            )
+        except Exception:
+            self.state_machine.recover_from_processing_error(snapshot)
+            raise
 
         next_question = reply["next_question"]
         if next_question:

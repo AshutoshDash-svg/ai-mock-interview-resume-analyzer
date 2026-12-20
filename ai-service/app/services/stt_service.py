@@ -241,23 +241,30 @@ class WhisperSTTService:
             )
             self.active_device = self.requested_device
             return self._model
-        except MemoryError:
+        except MemoryError as mem_err:
             if self.model_size == "tiny.en":
                 raise
             print(
                 f"[WhisperSTTService] Low RAM loading '{self.model_size}'. "
-                "Falling back cleanly to lighter 'tiny.en' on CPU int8."
+                "Attempting fallback to lighter 'tiny.en' on CPU int8."
             )
-            self.model_size = "tiny.en"
-            self._model = WhisperModel(
-                "tiny.en",
-                device="cpu",
-                compute_type="int8",
-                cpu_threads=1,
-                local_files_only=self.local_files_only,
-            )
-            self.active_device = "cpu"
-            return self._model
+            previous_size = self.model_size
+            try:
+                self._model = WhisperModel(
+                    "tiny.en",
+                    device="cpu",
+                    compute_type="int8",
+                    cpu_threads=1,
+                    local_files_only=self.local_files_only,
+                )
+                self.model_size = "tiny.en"
+                self.active_device = "cpu"
+                return self._model
+            except Exception as fallback_exc:
+                raise MemoryError(
+                    f"Low RAM prevented loading Whisper '{previous_size}', and fallback to "
+                    f"'tiny.en' was unavailable ({fallback_exc})."
+                ) from mem_err
         except Exception as exc:
             if self.requested_device != "cuda" or not is_cuda_runtime_error(exc):
                 raise
