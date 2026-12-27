@@ -28,7 +28,8 @@ temp_audio/
 logs/
 *.log
 
-# OS / Editor
+# OS / Editor / Agent Runtime
 .DS_Store
 Thumbs.db
 .vscode/
+.github/modernize/
