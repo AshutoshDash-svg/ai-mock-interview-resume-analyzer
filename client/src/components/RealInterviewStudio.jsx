@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  Activity,
   AlertCircle,
   Bot,
   CheckCircle2,
+  Clock,
   Eye,
   Loader2,
   MessageSquare,
   Mic,
   MicOff,
+  Pause,
   PhoneOff,
+  Play,
   Send,
   Sparkles,
   Square,
@@ -16,6 +20,7 @@ import {
   VideoOff,
   Volume2,
 } from 'lucide-react'
+import { useWebcamSampler } from '../hooks/useWebcamSampler'
 
 const STATE_BADGES = {
   IDLE: { label: 'Joining Room...', color: 'bg-slate-800 text-slate-200 border-slate-700' },
@@ -35,8 +40,12 @@ const STATE_BADGES = {
     label: 'Evaluating Response...',
     color: 'bg-amber-500/20 text-amber-300 border-amber-500/40',
   },
+  PAUSED: {
+    label: 'Interview Paused',
+    color: 'bg-amber-500/15 text-amber-200 border-amber-500/40',
+  },
   COMPLETED: {
-    label: 'Generating Final Verdict...',
+    label: 'Generating Final Report...',
     color: 'bg-sky-500/20 text-sky-300 border-sky-500/40',
   },
 }
@@ -54,6 +63,8 @@ export function RealInterviewStudio({ interview }) {
   const [showTranscript, setShowTranscript] = useState(true)
 
   const {
+    connectionStatus,
+    ollamaOnline,
     interviewState,
     sessionConfig,
     currentQuestion,
@@ -63,8 +74,12 @@ export function RealInterviewStudio({ interview }) {
     errorMessage,
     noticeMessage,
     isAiSpeaking,
+    audioPlayBlocked,
     isRecording,
     recordingSeconds,
+    elapsedSeconds,
+    questionMeta,
+    liveTranscript,
     mediaStream,
     micAvailable,
     visionStatus,
@@ -76,6 +91,10 @@ export function RealInterviewStudio({ interview }) {
     silenceProgress,
     startRecording,
     stopAndSubmitRecording,
+    pauseInterview,
+    resumeInterview,
+    playPendingAiAudio,
+    skipAudioPlayback,
     submitTextAnswer,
     sendVideoFrame,
     replayLastQuestion,
@@ -93,32 +112,19 @@ export function RealInterviewStudio({ interview }) {
     if (showTranscript) {
       chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
     }
-  }, [messages, showTranscript])
+  }, [messages, showTranscript, liveTranscript])
 
   const hasVideo = Boolean(mediaStream && mediaStream.getVideoTracks().length > 0)
 
-  // Sample lightweight 320x240 JPEG webcam frames every 2 seconds for MediaPipe tracking
-  useEffect(() => {
-    if (!hasVideo || interviewState === 'IDLE' || interviewState === 'COMPLETED') {
-      return undefined
-    }
-    const canvas = document.createElement('canvas')
-    canvas.width = 320
-    canvas.height = 240
-    const ctx = canvas.getContext('2d')
-
-    const timer = setInterval(() => {
-      const video = videoRef.current
-      if (!video || !ctx || video.readyState < 2) return
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.6)
-      sendVideoFrame(dataUrl)
-    }, 2000)
-
-    return () => clearInterval(timer)
-  }, [hasVideo, interviewState, sendVideoFrame])
+  useWebcamSampler({ videoRef, hasVideo, interviewState, sendVideoFrame })
 
   const badge = STATE_BADGES[interviewState] || STATE_BADGES.IDLE
+  const isPaused = interviewState === 'PAUSED'
+  const canPauseResume =
+    interviewState === 'AI_ASKING' ||
+    interviewState === 'WAITING_FOR_USER' ||
+    interviewState === 'USER_SPEAKING' ||
+    interviewState === 'PAUSED'
   const canAnswer =
     interviewState === 'WAITING_FOR_USER' || interviewState === 'USER_SPEAKING'
 
@@ -134,7 +140,11 @@ export function RealInterviewStudio({ interview }) {
       {/* Top Interview Call Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/90 px-5 py-3.5">
         <div className="flex flex-wrap items-center gap-2.5">
-          <span className="h-2.5 w-2.5 rounded-full bg-rose-500 animate-pulse" />
+          <span
+            className={`h-2.5 w-2.5 rounded-full ${
+              isPaused ? 'bg-amber-400' : 'bg-rose-500 animate-pulse'
+            }`}
+          />
           <span className="text-sm font-semibold text-white">
             {sessionConfig?.jobRole}
           </span>
@@ -142,19 +152,51 @@ export function RealInterviewStudio({ interview }) {
             Real Interview Mode
           </span>
           <span className="rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs capitalize text-slate-300">
-            Level: {difficulty}
+            Q {questionMeta?.current ?? 1}/{questionMeta?.total ?? sessionConfig?.maxQuestions} • {difficulty}
           </span>
           {isFollowUp && (
             <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-xs text-amber-300">
               Follow-Up Probe
             </span>
           )}
+          <span className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-950/70 px-2.5 py-0.5 text-xs text-slate-300">
+            <Clock className="h-3 w-3 text-sky-400" />
+            {formatTimer(elapsedSeconds)}
+          </span>
+          <span
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+              connectionStatus === 'connected' && ollamaOnline
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+            }`}
+          >
+            <Activity className="h-3 w-3" />
+            {connectionStatus !== 'connected'
+              ? 'WS Disconnected'
+              : ollamaOnline
+                ? 'Ollama Online'
+                : 'Ollama Offline'}
+          </span>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <span className={`rounded-full border px-3 py-1 text-xs font-medium ${badge.color}`}>
             {badge.label}
           </span>
+          {canPauseResume && (
+            <button
+              type="button"
+              onClick={isPaused ? resumeInterview : pauseInterview}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold ${
+                isPaused
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                  : 'border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20'
+              }`}
+            >
+              {isPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+              {isPaused ? 'Resume' : 'Pause'}
+            </button>
+          )}
           <button
             type="button"
             onClick={endInterviewEarly}
@@ -165,6 +207,29 @@ export function RealInterviewStudio({ interview }) {
           </button>
         </div>
       </div>
+
+      {audioPlayBlocked && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-violet-500/40 bg-violet-500/15 px-4 py-3 text-sm text-violet-100">
+          <span>Browser paused autoplay audio. Click to hear Alex&apos;s question before replying:</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={playPendingAiAudio}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-violet-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-violet-400"
+            >
+              <Volume2 className="h-3.5 w-3.5" />
+              Play Question Audio
+            </button>
+            <button
+              type="button"
+              onClick={skipAudioPlayback}
+              className="rounded-lg border border-violet-400/40 px-3 py-1.5 text-xs font-medium text-violet-200 hover:bg-violet-500/20"
+            >
+              Skip &amp; Answer
+            </button>
+          </div>
+        </div>
+      )}
 
       {errorMessage && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
@@ -426,19 +491,23 @@ export function RealInterviewStudio({ interview }) {
               <button
                 type="button"
                 onClick={startRecording}
-                disabled={!canAnswer || !micAvailable || isAiSpeaking || isMicMuted}
+                disabled={!canAnswer || !micAvailable || isAiSpeaking || isMicMuted || audioPlayBlocked}
                 className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-5 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Mic className="h-4 w-4" />
-                {isAiSpeaking
-                  ? 'Wait for Alex to finish...'
-                  : isMicMuted
-                    ? 'Unmute to Speak'
-                    : canAnswer
-                      ? handsFreeEnabled
-                        ? 'Listening Automatically...'
-                        : 'Click to Speak'
-                      : 'Preparing Room...'}
+                {isPaused
+                  ? 'Interview Paused — Click Resume'
+                  : audioPlayBlocked
+                    ? 'Click Play Question Audio Above First'
+                    : isAiSpeaking
+                      ? 'Wait for Alex to finish...'
+                      : isMicMuted
+                        ? 'Unmute to Speak'
+                        : canAnswer
+                          ? handsFreeEnabled
+                            ? 'Listening Automatically...'
+                            : 'Click to Speak'
+                          : 'Preparing Room...'}
               </button>
             )}
           </div>
@@ -511,6 +580,16 @@ export function RealInterviewStudio({ interview }) {
               </div>
             </div>
           ))}
+          {isRecording && liveTranscript && (
+            <div className="flex flex-col items-end">
+              <div className="max-w-[85%] rounded-2xl border border-dashed border-sky-400/40 bg-sky-500/10 px-4 py-2.5 text-sm italic leading-relaxed text-sky-200">
+                <div className="mb-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-400">
+                  You (Live Captions — finalizing with Whisper on submit...)
+                </div>
+                {liveTranscript}
+              </div>
+            </div>
+          )}
           <div ref={chatEndRef} />
         </div>
       )}

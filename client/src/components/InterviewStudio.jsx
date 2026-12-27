@@ -1,15 +1,20 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  Activity,
   AlertCircle,
+  Clock,
   Eye,
   Loader2,
   Mic,
+  Pause,
   PhoneOff,
+  Play,
   Send,
   Square,
   Volume2,
   VideoOff,
 } from 'lucide-react'
+import { useWebcamSampler } from '../hooks/useWebcamSampler'
 
 const STATE_LABELS = {
   IDLE: { label: 'Connecting...', color: 'bg-slate-700 text-slate-200' },
@@ -17,6 +22,7 @@ const STATE_LABELS = {
   WAITING_FOR_USER: { label: 'Your Turn to Answer', color: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' },
   USER_SPEAKING: { label: 'Recording Answer...', color: 'bg-rose-500/20 text-rose-300 border-rose-500/40' },
   PROCESSING_TURN: { label: 'Transcribing & Evaluating...', color: 'bg-amber-500/20 text-amber-300 border-amber-500/40' },
+  PAUSED: { label: 'Interview Paused', color: 'bg-amber-500/15 text-amber-200 border-amber-500/40' },
   COMPLETED: { label: 'Interview Completed', color: 'bg-sky-500/20 text-sky-300 border-sky-500/40' },
 }
 
@@ -32,6 +38,8 @@ export function InterviewStudio({ interview }) {
   const [textDraft, setTextDraft] = useState('')
 
   const {
+    connectionStatus,
+    ollamaOnline,
     interviewState,
     sessionConfig,
     currentQuestion,
@@ -42,13 +50,21 @@ export function InterviewStudio({ interview }) {
     errorMessage,
     noticeMessage,
     isAiSpeaking,
+    audioPlayBlocked,
     isRecording,
     recordingSeconds,
+    elapsedSeconds,
+    questionMeta,
+    liveTranscript,
     mediaStream,
     micAvailable,
     visionStatus,
     startRecording,
     stopAndSubmitRecording,
+    pauseInterview,
+    resumeInterview,
+    playPendingAiAudio,
+    skipAudioPlayback,
     submitTextAnswer,
     sendVideoFrame,
     replayLastQuestion,
@@ -64,38 +80,19 @@ export function InterviewStudio({ interview }) {
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, practiceFeedback])
+  }, [messages, practiceFeedback, liveTranscript])
 
   const hasVideo = Boolean(mediaStream && mediaStream.getVideoTracks().length > 0)
 
-  // Sample 1 lightweight webcam frame (320x240 JPEG) every 2 seconds for CV engagement
-  useEffect(() => {
-    if (
-      !hasVideo ||
-      interviewState === 'IDLE' ||
-      interviewState === 'COMPLETED'
-    ) {
-      return
-    }
-    const canvas = document.createElement('canvas')
-    canvas.width = 320
-    canvas.height = 240
-    const ctx = canvas.getContext('2d')
-
-    const timer = setInterval(() => {
-      const video = videoRef.current
-      if (!video || !ctx || video.readyState < 2) return
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.6)
-      sendVideoFrame(dataUrl)
-    }, 2000)
-
-    return () => {
-      clearInterval(timer)
-    }
-  }, [hasVideo, interviewState, sendVideoFrame])
+  useWebcamSampler({ videoRef, hasVideo, interviewState, sendVideoFrame })
 
   const badge = STATE_LABELS[interviewState] || STATE_LABELS.IDLE
+  const isPaused = interviewState === 'PAUSED'
+  const canPauseResume =
+    interviewState === 'AI_ASKING' ||
+    interviewState === 'WAITING_FOR_USER' ||
+    interviewState === 'USER_SPEAKING' ||
+    interviewState === 'PAUSED'
   const canAnswer =
     interviewState === 'WAITING_FOR_USER' || interviewState === 'USER_SPEAKING'
 
@@ -110,7 +107,7 @@ export function InterviewStudio({ interview }) {
     <div className="mx-auto max-w-6xl space-y-5">
       {/* Top Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/80 px-5 py-3.5">
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <span className="text-sm font-semibold text-white">
             {sessionConfig?.jobRole}
           </span>
@@ -124,19 +121,51 @@ export function InterviewStudio({ interview }) {
             {sessionConfig?.mode} mode
           </span>
           <span className="rounded-full border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs capitalize text-slate-300">
-            Difficulty: {difficulty}
+            Q {questionMeta?.current ?? 1}/{questionMeta?.total ?? sessionConfig?.maxQuestions} • {difficulty}
           </span>
           {isFollowUp && (
             <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-xs text-amber-300">
               Follow-Up
             </span>
           )}
+          <span className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-950/70 px-2.5 py-0.5 text-xs text-slate-300">
+            <Clock className="h-3 w-3 text-sky-400" />
+            {formatTimer(elapsedSeconds)}
+          </span>
+          <span
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+              connectionStatus === 'connected' && ollamaOnline
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+            }`}
+          >
+            <Activity className="h-3 w-3" />
+            {connectionStatus !== 'connected'
+              ? 'WS Disconnected'
+              : ollamaOnline
+                ? 'Ollama Online'
+                : 'Ollama Offline'}
+          </span>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <span className={`rounded-full border px-3 py-1 text-xs font-medium ${badge.color}`}>
             {badge.label}
           </span>
+          {canPauseResume && (
+            <button
+              type="button"
+              onClick={isPaused ? resumeInterview : pauseInterview}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium ${
+                isPaused
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                  : 'border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20'
+              }`}
+            >
+              {isPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+              {isPaused ? 'Resume' : 'Pause'}
+            </button>
+          )}
           <button
             type="button"
             onClick={endInterviewEarly}
@@ -147,6 +176,29 @@ export function InterviewStudio({ interview }) {
           </button>
         </div>
       </div>
+
+      {audioPlayBlocked && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-violet-500/40 bg-violet-500/15 px-4 py-3 text-sm text-violet-100">
+          <span>Browser paused autoplay audio. Click to hear your interviewer&apos;s question before speaking:</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={playPendingAiAudio}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-violet-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-violet-400"
+            >
+              <Volume2 className="h-3.5 w-3.5" />
+              Play Question Audio
+            </button>
+            <button
+              type="button"
+              onClick={skipAudioPlayback}
+              className="rounded-lg border border-violet-400/40 px-3 py-1.5 text-xs font-medium text-violet-200 hover:bg-violet-500/20"
+            >
+              Skip &amp; Answer
+            </button>
+          </div>
+        </div>
+      )}
 
       {errorMessage && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
@@ -253,15 +305,19 @@ export function InterviewStudio({ interview }) {
               <button
                 type="button"
                 onClick={startRecording}
-                disabled={!canAnswer || !micAvailable || isAiSpeaking}
+                disabled={!canAnswer || !micAvailable || isAiSpeaking || audioPlayBlocked}
                 className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 py-3.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Mic className="h-4 w-4" />
-                {isAiSpeaking
-                  ? 'Wait for AI to finish speaking...'
-                  : canAnswer
-                    ? 'Click to Speak Your Answer'
-                    : 'Waiting...'}
+                {isPaused
+                  ? 'Interview Paused — Click Resume'
+                  : audioPlayBlocked
+                    ? 'Click Play Question Audio Above First'
+                    : isAiSpeaking
+                      ? 'Wait for AI to finish speaking...'
+                      : canAnswer
+                        ? 'Click to Speak Your Answer'
+                        : 'Waiting...'}
               </button>
             ) : (
               <button
@@ -349,6 +405,16 @@ export function InterviewStudio({ interview }) {
                 </div>
               </div>
             ))}
+            {isRecording && liveTranscript && (
+              <div className="flex flex-col items-end">
+                <div className="max-w-[85%] rounded-2xl border border-dashed border-sky-400/40 bg-sky-500/10 px-4 py-2.5 text-sm italic leading-relaxed text-sky-200">
+                  <div className="mb-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-400">
+                    You (Live Captions — finalizing with Whisper on submit...)
+                  </div>
+                  {liveTranscript}
+                </div>
+              </div>
+            )}
             <div ref={chatEndRef} />
           </div>
 

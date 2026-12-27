@@ -183,6 +183,21 @@ class TestInterviewStateMachine(unittest.TestCase):
         self.assertEqual(len(engine.turns), 0)
         self.assertEqual(engine.core_questions_asked, 1)
 
+    def test_pause_and_resume_restores_previous_turn_state(self) -> None:
+        engine = InterviewStateMachine(session_id="sess-007", job_role="Backend Dev", max_core_questions=3)
+        engine.start_interview()
+        self.assertEqual(engine.remaining_questions, 2)
+        engine.mark_question_spoken()
+
+        self.assertEqual(engine.pause_interview(), InterviewState.PAUSED)
+        with self.assertRaises(InvalidStateTransitionError):
+            engine.begin_processing_answer()
+
+        self.assertEqual(engine.resume_interview(), InterviewState.WAITING_FOR_USER)
+        summary = engine.build_summary_metrics()
+        self.assertIn("elapsed_seconds", summary)
+        self.assertEqual(summary["remaining_questions"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -285,6 +285,32 @@ class TestWebSocketInterviewServer(unittest.TestCase):
                 recovered = ws.receive_json()
                 self.assertEqual(recovered["state"], "WAITING_FOR_USER")
 
+    def test_pause_and_resume_websocket_blocks_answers_while_paused(self) -> None:
+        app = _build_test_app()
+        with TestClient(app) as client:
+            with client.websocket_connect("/ws/interview/ws-pause-1") as ws:
+                ws.send_json({"type": "start_session", "mode": "real", "max_questions": 2})
+                state1 = ws.receive_json()
+                self.assertEqual(state1["state"], "AI_ASKING")
+                self.assertEqual(state1["remaining_questions"], 1)
+                ws.receive_json()  # ai_turn
+
+                ws.send_json({"type": "tts_playback_finished"})
+                self.assertEqual(ws.receive_json()["state"], "WAITING_FOR_USER")
+
+                ws.send_json({"type": "pause_session"})
+                paused_evt = ws.receive_json()
+                self.assertEqual(paused_evt["state"], "PAUSED")
+
+                ws.send_json({"type": "submit_text", "text": "Answer during pause"})
+                err = ws.receive_json()
+                self.assertEqual(err["type"], "error")
+                self.assertIn("PAUSED", err["message"])
+
+                ws.send_json({"type": "resume_session"})
+                resumed_evt = ws.receive_json()
+                self.assertEqual(resumed_evt["state"], "WAITING_FOR_USER")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -148,8 +148,19 @@ async def _finalize_report_payload(
     return report
 
 
-async def _send_state(websocket: WebSocket, state: InterviewState) -> None:
-    await websocket.send_json({"type": "state_change", "state": state.value})
+async def _send_state(
+    websocket: WebSocket,
+    state: InterviewState,
+    runner: Optional[ConversationalInterviewRunner] = None,
+) -> None:
+    payload: Dict[str, Any] = {"type": "state_change", "state": state.value}
+    if runner is not None:
+        sm = runner.state_machine
+        payload["elapsed_seconds"] = sm.elapsed_seconds
+        payload["core_question_number"] = sm.core_questions_asked
+        payload["max_core_questions"] = sm.max_core_questions
+        payload["remaining_questions"] = sm.remaining_questions
+    await websocket.send_json(payload)
 
 
 async def _send_error(websocket: WebSocket, message: str) -> None:
@@ -181,7 +192,7 @@ async def _emit_ai_turn(
         )
 
     audio_b64 = await _synthesize_audio_b64(tts, turn.spoken_text)
-    await _send_state(websocket, turn.state)
+    await _send_state(websocket, turn.state, ctx.runner)
     await websocket.send_json(
         {
             "type": "ai_turn",
@@ -279,7 +290,7 @@ async def _handle_audio_bytes(
         )
         return
 
-    await _send_state(websocket, InterviewState.PROCESSING_TURN)
+    await _send_state(websocket, InterviewState.PROCESSING_TURN, ctx.runner)
 
     hint = f"{ctx.runner.state_machine.job_role}, {ctx.runner.resume_summary}".strip(", ")
     stt_result: STTResult = await stt.transcribe_bytes_async(
@@ -295,7 +306,7 @@ async def _handle_audio_bytes(
                 "message": "I didn't catch clear speech. Please try answering again.",
             }
         )
-        await _send_state(websocket, ctx.runner.state_machine.state)
+        await _send_state(websocket, ctx.runner.state_machine.state, ctx.runner)
         return
 
     am = stt_result.audio_metrics
@@ -371,14 +382,27 @@ async def _handle_json_message(
             await _send_error(websocket, "Session not started.")
         else:
             state = ctx.runner.mark_ai_finished_speaking()
-            await _send_state(websocket, state)
+            await _send_state(websocket, state, ctx.runner)
     elif msg_type == "user_started_speaking":
         if ctx.runner is None:
             await _send_error(websocket, "Session not started.")
         else:
             ctx.audio_buffer.clear()
             state = ctx.runner.mark_user_started_speaking()
-            await _send_state(websocket, state)
+            await _send_state(websocket, state, ctx.runner)
+    elif msg_type == "pause_session":
+        if ctx.runner is None:
+            await _send_error(websocket, "Session not started.")
+        else:
+            ctx.audio_buffer.clear()
+            state = ctx.runner.state_machine.pause_interview()
+            await _send_state(websocket, state, ctx.runner)
+    elif msg_type == "resume_session":
+        if ctx.runner is None:
+            await _send_error(websocket, "Session not started.")
+        else:
+            state = ctx.runner.state_machine.resume_interview()
+            await _send_state(websocket, state, ctx.runner)
     elif msg_type == "video_frame":
         await _handle_video_frame(
             websocket, str(payload.get("image_base64", "")), ctx, vision_analyzer
@@ -414,12 +438,12 @@ async def _handle_json_message(
         if not text:
             await _send_error(websocket, "Text answer cannot be empty.")
         else:
-            await _send_state(websocket, InterviewState.PROCESSING_TURN)
+            await _send_state(websocket, InterviewState.PROCESSING_TURN, ctx.runner)
             await _process_transcript_turn(websocket, text, ctx, tts)
     elif msg_type == "end_session":
         if ctx.runner is not None:
             state = ctx.runner.state_machine.force_end_interview()
-            await _send_state(websocket, state)
+            await _send_state(websocket, state, ctx.runner)
             report = await _finalize_report_payload(
                 ctx, ctx.runner.state_machine.build_summary_metrics()
             )
@@ -451,6 +475,11 @@ async def interview_websocket(websocket: WebSocket, session_id: str) -> None:
                 break
 
             if message.get("bytes") is not None:
+                if ctx.runner is None or ctx.runner.state_machine.state not in {
+                    InterviewState.WAITING_FOR_USER,
+                    InterviewState.USER_SPEAKING,
+                }:
+                    continue
                 chunk = message["bytes"]
                 if len(ctx.audio_buffer) + len(chunk) > MAX_AUDIO_BYTES:
                     ctx.audio_buffer.clear()
@@ -491,7 +520,7 @@ async def interview_websocket(websocket: WebSocket, session_id: str) -> None:
                 await _send_error(websocket, str(exc))
                 if ctx.runner is not None:
                     recovered = ctx.runner.state_machine.recover_from_processing_error()
-                    await _send_state(websocket, recovered)
+                    await _send_state(websocket, recovered, ctx.runner)
             except Exception as exc:
                 traceback.print_exc()
                 await _send_error(
@@ -500,7 +529,7 @@ async def interview_websocket(websocket: WebSocket, session_id: str) -> None:
                 )
                 if ctx.runner is not None:
                     recovered = ctx.runner.state_machine.recover_from_processing_error()
-                    await _send_state(websocket, recovered)
+                    await _send_state(websocket, recovered, ctx.runner)
 
     except WebSocketDisconnect:
         pass

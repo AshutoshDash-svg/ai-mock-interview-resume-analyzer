@@ -7,6 +7,7 @@ deterministic rubric scoring, adaptive difficulty, and conversation history.
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from time import monotonic
 from typing import Any, Dict, List, Optional, Set
 
 
@@ -18,6 +19,7 @@ class InterviewState(str, Enum):
     WAITING_FOR_USER = "WAITING_FOR_USER"
     USER_SPEAKING = "USER_SPEAKING"
     PROCESSING_TURN = "PROCESSING_TURN"
+    PAUSED = "PAUSED"
     COMPLETED = "COMPLETED"
 
 
@@ -50,19 +52,30 @@ class InvalidStateTransitionError(RuntimeError):
 
 ALLOWED_TRANSITIONS: Dict[InterviewState, Set[InterviewState]] = {
     InterviewState.IDLE: {InterviewState.AI_ASKING, InterviewState.COMPLETED},
-    InterviewState.AI_ASKING: {InterviewState.WAITING_FOR_USER, InterviewState.COMPLETED},
+    InterviewState.AI_ASKING: {
+        InterviewState.WAITING_FOR_USER,
+        InterviewState.PAUSED,
+        InterviewState.COMPLETED,
+    },
     InterviewState.WAITING_FOR_USER: {
         InterviewState.USER_SPEAKING,
         InterviewState.PROCESSING_TURN,  # Supports direct push-to-talk audio submit
+        InterviewState.PAUSED,
         InterviewState.COMPLETED,
     },
     InterviewState.USER_SPEAKING: {
         InterviewState.PROCESSING_TURN,
+        InterviewState.PAUSED,
         InterviewState.COMPLETED,
     },
     InterviewState.PROCESSING_TURN: {
         InterviewState.AI_ASKING,
         InterviewState.WAITING_FOR_USER,  # Recover cleanly if STT/LLM/TTS errors
+        InterviewState.COMPLETED,
+    },
+    InterviewState.PAUSED: {
+        InterviewState.AI_ASKING,
+        InterviewState.WAITING_FOR_USER,
         InterviewState.COMPLETED,
     },
     InterviewState.COMPLETED: set(),
@@ -192,6 +205,12 @@ class InterviewStateMachine:
         self.follow_ups_on_current_topic: int = 0
         self.turns: List[ConversationTurn] = []
 
+        self._started_at: Optional[float] = None
+        self._completed_at: Optional[float] = None
+        self._pause_started_at: Optional[float] = None
+        self._paused_seconds_total: float = 0.0
+        self._pre_pause_state: Optional[InterviewState] = None
+
     def _transition(self, target: InterviewState) -> InterviewState:
         """Move to target state if permitted; otherwise raise a descriptive error."""
         allowed = ALLOWED_TRANSITIONS[self.state]
@@ -199,27 +218,88 @@ class InterviewStateMachine:
             raise InvalidStateTransitionError(
                 f"Cannot transition from {self.state.value} to {target.value}."
             )
+        if target == InterviewState.COMPLETED and self._completed_at is None:
+            if self._pause_started_at is not None:
+                self._paused_seconds_total += max(0.0, monotonic() - self._pause_started_at)
+                self._pause_started_at = None
+            self._completed_at = monotonic()
         self.state = target
         return self.state
+
+    @property
+    def elapsed_seconds(self) -> int:
+        """Active interview duration in seconds, excluding any paused intervals."""
+        if self._started_at is None:
+            return 0
+        end_ref = self._completed_at if self._completed_at is not None else monotonic()
+        paused_live = (
+            max(0.0, monotonic() - self._pause_started_at)
+            if self._pause_started_at is not None and self._completed_at is None
+            else 0.0
+        )
+        return max(0, int(round(end_ref - self._started_at - self._paused_seconds_total - paused_live)))
+
+    @property
+    def remaining_questions(self) -> int:
+        """Number of planned core questions remaining after the current question."""
+        if self.state == InterviewState.COMPLETED:
+            return 0
+        return max(0, self.max_core_questions - self.core_questions_asked)
 
     def start_interview(self) -> InterviewState:
         """Begin session and move to AI_ASKING for the first core question."""
         self._transition(InterviewState.AI_ASKING)
+        if self._started_at is None:
+            self._started_at = monotonic()
         self.core_questions_asked = 1
         self.follow_ups_on_current_topic = 0
         return self.state
 
     def mark_question_spoken(self) -> InterviewState:
         """Mark TTS playback complete so the frontend can arm the microphone."""
+        if self.state == InterviewState.WAITING_FOR_USER:
+            return self.state
+        if self.state == InterviewState.PAUSED:
+            self._pre_pause_state = InterviewState.WAITING_FOR_USER
+            return self.state
         return self._transition(InterviewState.WAITING_FOR_USER)
 
     def start_user_speaking(self) -> InterviewState:
         """Indicate the student has begun speaking."""
+        if self.state == InterviewState.USER_SPEAKING:
+            return self.state
         return self._transition(InterviewState.USER_SPEAKING)
 
     def begin_processing_answer(self) -> InterviewState:
         """Lock turn submission while STT and LLM evaluation run."""
         return self._transition(InterviewState.PROCESSING_TURN)
+
+    def pause_interview(self) -> InterviewState:
+        """Pause an active interview without losing turns or inflating duration."""
+        if self.state == InterviewState.PAUSED:
+            return self.state
+        previous = self.state
+        self._transition(InterviewState.PAUSED)
+        self._pre_pause_state = (
+            InterviewState.AI_ASKING
+            if previous == InterviewState.AI_ASKING
+            else InterviewState.WAITING_FOR_USER
+        )
+        self._pause_started_at = monotonic()
+        return self.state
+
+    def resume_interview(self) -> InterviewState:
+        """Resume a paused interview back into active conversation."""
+        if self.state != InterviewState.PAUSED:
+            raise InvalidStateTransitionError(
+                f"Cannot resume interview from {self.state.value}; session is not paused."
+            )
+        if self._pause_started_at is not None:
+            self._paused_seconds_total += max(0.0, monotonic() - self._pause_started_at)
+            self._pause_started_at = None
+        target = self._pre_pause_state or InterviewState.WAITING_FOR_USER
+        self._pre_pause_state = None
+        return self._transition(target)
 
     def snapshot_turn_state(self) -> Dict[str, Any]:
         """Capture counters before turn evaluation so aborted turns can roll back."""
@@ -392,6 +472,8 @@ class InterviewStateMachine:
                 "job_role": self.job_role,
                 "mode": self.mode.value,
                 "total_turns": 0,
+                "elapsed_seconds": self.elapsed_seconds,
+                "remaining_questions": self.remaining_questions,
                 "average_scores": {},
                 "mistakes_to_review": [],
                 "missing_concepts_to_study": [],
@@ -438,6 +520,8 @@ class InterviewStateMachine:
             "final_difficulty": self.current_difficulty.value,
             "total_turns": total_turns,
             "core_questions_covered": self.core_questions_asked,
+            "remaining_questions": self.remaining_questions,
+            "elapsed_seconds": self.elapsed_seconds,
             "average_scores": {
                 "overall": avg("overall_score"),
                 "technical_correctness": avg("technical_correctness"),

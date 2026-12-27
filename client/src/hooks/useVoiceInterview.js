@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AI_WS_URL, apiClient } from '../config/api'
+import { AI_WS_URL, aiHttpClient, apiClient } from '../config/api'
 
 function pickSupportedAudioMimeType() {
   if (typeof MediaRecorder === 'undefined') {
@@ -46,6 +46,11 @@ export function useVoiceInterview(user = null) {
   const [isMicMuted, setIsMicMuted] = useState(false)
   const [liveVolume, setLiveVolume] = useState(0)
   const [silenceProgress, setSilenceProgress] = useState(0)
+  const [audioPlayBlocked, setAudioPlayBlocked] = useState(false)
+  const [elapsedSeconds, setElapsedSeconds] = useState(0)
+  const [questionMeta, setQuestionMeta] = useState({ current: 1, total: 3, remaining: 2 })
+  const [liveTranscript, setLiveTranscript] = useState('')
+  const [ollamaOnline, setOllamaOnline] = useState(true)
 
   const wsRef = useRef(null)
   const mediaStreamRef = useRef(null)
@@ -53,6 +58,8 @@ export function useVoiceInterview(user = null) {
   const audioChunksRef = useRef([])
   const audioPlayerRef = useRef(null)
   const lastAiAudioRef = useRef('')
+  const pendingNotifyRef = useRef(false)
+  const speechRecRef = useRef(null)
   const timerRef = useRef(null)
   const messagesRef = useRef([])
   const sessionConfigRef = useRef(null)
@@ -78,18 +85,63 @@ export function useVoiceInterview(user = null) {
     }
   }, [])
 
+  const stopLiveCaptions = useCallback(() => {
+    if (speechRecRef.current) {
+      try {
+        speechRecRef.current.onresult = null
+        speechRecRef.current.onerror = null
+        speechRecRef.current.onend = null
+        speechRecRef.current.stop()
+      } catch {
+        // Ignore already-stopped SpeechRecognition instance
+      }
+      speechRecRef.current = null
+    }
+    setLiveTranscript('')
+  }, [])
+
+  const startLiveCaptions = useCallback(() => {
+    stopLiveCaptions()
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition
+    if (!SpeechRec) return
+    try {
+      const rec = new SpeechRec()
+      rec.continuous = true
+      rec.interimResults = true
+      rec.lang = 'en-US'
+      rec.onresult = (evt) => {
+        let combined = ''
+        for (let i = 0; i < evt.results.length; i += 1) {
+          combined += evt.results[i][0]?.transcript || ''
+        }
+        setLiveTranscript(combined.trim())
+      }
+      rec.onerror = () => {}
+      rec.onend = () => {}
+      rec.start()
+      speechRecRef.current = rec
+    } catch {
+      speechRecRef.current = null
+    }
+  }, [stopLiveCaptions])
+
   const stopAudioPlayback = useCallback(() => {
     if (audioPlayerRef.current) {
+      audioPlayerRef.current.onended = null
+      audioPlayerRef.current.onerror = null
       audioPlayerRef.current.pause()
       audioPlayerRef.current.src = ''
       audioPlayerRef.current = null
     }
     setIsAiSpeaking(false)
+    setAudioPlayBlocked(false)
   }, [])
 
   const cleanupMediaAndSocket = useCallback(() => {
     stopTimer()
+    stopLiveCaptions()
     stopAudioPlayback()
+    pendingNotifyRef.current = false
 
     if (
       mediaRecorderRef.current &&
@@ -125,7 +177,7 @@ export function useVoiceInterview(user = null) {
       }
       wsRef.current = null
     }
-  }, [stopAudioPlayback, stopTimer])
+  }, [stopAudioPlayback, stopLiveCaptions, stopTimer])
 
   useEffect(() => {
     return () => {
@@ -146,6 +198,7 @@ export function useVoiceInterview(user = null) {
     (audioBase64, notifyFinished) => {
       stopAudioPlayback()
       if (!audioBase64) {
+        pendingNotifyRef.current = false
         if (notifyFinished) {
           sendJson({ type: 'tts_playback_finished' })
         }
@@ -153,6 +206,7 @@ export function useVoiceInterview(user = null) {
       }
 
       lastAiAudioRef.current = audioBase64
+      pendingNotifyRef.current = Boolean(notifyFinished)
       const blob = base64ToWavBlob(audioBase64)
       const objectUrl = URL.createObjectURL(blob)
       const audio = new Audio(objectUrl)
@@ -165,7 +219,10 @@ export function useVoiceInterview(user = null) {
           audioPlayerRef.current = null
         }
         setIsAiSpeaking(false)
-        if (notifyFinished) {
+        setAudioPlayBlocked(false)
+        const shouldNotify = pendingNotifyRef.current
+        pendingNotifyRef.current = false
+        if (shouldNotify) {
           sendJson({ type: 'tts_playback_finished' })
         }
       }
@@ -173,15 +230,35 @@ export function useVoiceInterview(user = null) {
       audio.onended = finish
       audio.onerror = finish
       audio.play().catch(() => {
-        finish()
+        // Autoplay blocked by browser policy: do NOT unlock mic until user hears/skips audio
+        URL.revokeObjectURL(objectUrl)
+        if (audioPlayerRef.current === audio) {
+          audioPlayerRef.current = null
+        }
+        setIsAiSpeaking(false)
+        setAudioPlayBlocked(true)
       })
     },
     [sendJson, stopAudioPlayback],
   )
 
+  const playPendingAiAudio = useCallback(() => {
+    if (!lastAiAudioRef.current) return
+    playAiAudio(lastAiAudioRef.current, pendingNotifyRef.current)
+  }, [playAiAudio])
+
+  const skipAudioPlayback = useCallback(() => {
+    stopAudioPlayback()
+    const shouldNotify = pendingNotifyRef.current
+    pendingNotifyRef.current = false
+    if (shouldNotify) {
+      sendJson({ type: 'tts_playback_finished' })
+    }
+  }, [sendJson, stopAudioPlayback])
+
   const replayLastQuestion = useCallback(() => {
     if (!lastAiAudioRef.current) return
-    playAiAudio(lastAiAudioRef.current, false)
+    playAiAudio(lastAiAudioRef.current, pendingNotifyRef.current)
   }, [playAiAudio])
 
   const persistFinalReport = useCallback(async (report) => {
@@ -224,6 +301,12 @@ export function useVoiceInterview(user = null) {
       setCurrentQuestion('')
       setDifficulty(config.difficulty)
       setIsFollowUp(false)
+      setElapsedSeconds(0)
+      setQuestionMeta({
+        current: 1,
+        total: Number(config.maxQuestions || 3),
+        remaining: Math.max(0, Number(config.maxQuestions || 3) - 1),
+      })
       setHandsFreeEnabled(config.mode === 'real')
       setSessionConfig(config)
       sessionConfigRef.current = config
@@ -305,6 +388,16 @@ export function useVoiceInterview(user = null) {
 
         if (data.type === 'state_change') {
           setInterviewState(data.state)
+          if (data.elapsed_seconds !== undefined) {
+            setElapsedSeconds(Number(data.elapsed_seconds))
+          }
+          if (data.core_question_number !== undefined) {
+            setQuestionMeta({
+              current: Number(data.core_question_number),
+              total: Number(data.max_core_questions || sessionConfigRef.current?.maxQuestions || 3),
+              remaining: Number(data.remaining_questions ?? 0),
+            })
+          }
           return
         }
 
@@ -413,12 +506,13 @@ export function useVoiceInterview(user = null) {
     mediaRecorderRef.current = recorder
     setIsRecording(true)
     setRecordingSeconds(0)
+    startLiveCaptions()
 
     stopTimer()
     timerRef.current = setInterval(() => {
       setRecordingSeconds((sec) => sec + 1)
     }, 1000)
-  }, [sendJson, stopTimer])
+  }, [sendJson, startLiveCaptions, stopTimer])
 
   const stopAndSubmitRecording = useCallback(() => {
     const recorder = mediaRecorderRef.current
@@ -427,6 +521,7 @@ export function useVoiceInterview(user = null) {
     }
 
     stopTimer()
+    stopLiveCaptions()
     setIsRecording(false)
     setSilenceProgress(0)
     setLiveVolume(0)
@@ -455,7 +550,7 @@ export function useVoiceInterview(user = null) {
     }
 
     recorder.stop()
-  }, [stopTimer])
+  }, [stopLiveCaptions, stopTimer])
 
   const enterRealLobby = useCallback(
     (config) => {
@@ -621,6 +716,70 @@ export function useVoiceInterview(user = null) {
     stopAndSubmitRecording,
   ])
 
+  // Live active interview elapsed timer (pauses automatically when state is PAUSED)
+  useEffect(() => {
+    if (
+      !sessionConfig ||
+      interviewState === 'IDLE' ||
+      interviewState === 'PAUSED' ||
+      interviewState === 'COMPLETED'
+    ) {
+      return undefined
+    }
+    const tick = setInterval(() => {
+      setElapsedSeconds((sec) => sec + 1)
+    }, 1000)
+    return () => clearInterval(tick)
+  }, [interviewState, sessionConfig])
+
+  // Lightweight periodic Ollama & AI service status check during active call
+  useEffect(() => {
+    if (!sessionConfig || interviewState === 'COMPLETED') {
+      return undefined
+    }
+    let active = true
+    const check = async () => {
+      try {
+        const res = await aiHttpClient.get('/health')
+        if (active) {
+          setOllamaOnline(res.data?.ollama_status === 'online')
+        }
+      } catch {
+        if (active) setOllamaOnline(false)
+      }
+    }
+    check()
+    const timer = setInterval(check, 15000)
+    return () => {
+      active = false
+      clearInterval(timer)
+    }
+  }, [interviewState, sessionConfig])
+
+  const pauseInterview = useCallback(() => {
+    stopAudioPlayback()
+    stopLiveCaptions()
+    if (
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state !== 'inactive'
+    ) {
+      stopTimer()
+      mediaRecorderRef.current.onstop = null
+      mediaRecorderRef.current.stop()
+      mediaRecorderRef.current = null
+      audioChunksRef.current = []
+      setIsRecording(false)
+      setRecordingSeconds(0)
+    }
+    setSilenceProgress(0)
+    setLiveVolume(0)
+    sendJson({ type: 'pause_session' })
+  }, [sendJson, stopAudioPlayback, stopLiveCaptions, stopTimer])
+
+  const resumeInterview = useCallback(() => {
+    sendJson({ type: 'resume_session' })
+  }, [sendJson])
+
   const submitTextAnswer = useCallback(
     (text) => {
       const trimmed = text.trim()
@@ -646,6 +805,8 @@ export function useVoiceInterview(user = null) {
 
   const endInterviewEarly = useCallback(() => {
     stopAudioPlayback()
+    stopLiveCaptions()
+    pendingNotifyRef.current = false
     if (isRecording) {
       stopTimer()
       if (
@@ -661,7 +822,7 @@ export function useVoiceInterview(user = null) {
     setSilenceProgress(0)
     setLiveVolume(0)
     sendJson({ type: 'end_session' })
-  }, [isRecording, sendJson, stopAudioPlayback, stopTimer])
+  }, [isRecording, sendJson, stopAudioPlayback, stopLiveCaptions, stopTimer])
 
   const resetInterview = useCallback(() => {
     cleanupMediaAndSocket()
@@ -681,10 +842,15 @@ export function useVoiceInterview(user = null) {
     setNoticeMessage('')
     setVisionStatus(null)
     setHandsFreeEnabled(true)
+    setElapsedSeconds(0)
+    setLiveTranscript('')
+    setAudioPlayBlocked(false)
+    setOllamaOnline(true)
   }, [cleanupMediaAndSocket])
 
   return {
     connectionStatus,
+    ollamaOnline,
     interviewState,
     lobbyConfig,
     sessionConfig,
@@ -698,8 +864,12 @@ export function useVoiceInterview(user = null) {
     errorMessage,
     noticeMessage,
     isAiSpeaking,
+    audioPlayBlocked,
     isRecording,
     recordingSeconds,
+    elapsedSeconds,
+    questionMeta,
+    liveTranscript,
     mediaStream,
     micAvailable,
     visionStatus,
@@ -715,6 +885,10 @@ export function useVoiceInterview(user = null) {
     startInterview,
     startRecording,
     stopAndSubmitRecording,
+    pauseInterview,
+    resumeInterview,
+    playPendingAiAudio,
+    skipAudioPlayback,
     submitTextAnswer,
     sendVideoFrame,
     replayLastQuestion,
